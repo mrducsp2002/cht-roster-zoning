@@ -490,7 +490,7 @@ def test_week51_full_constraints_and_export(tmp_path: Path):
                     cas_formula_cells.append(ws_mon.cell(r, c))
     assert cas_formula_cells, "Expected idle casual slots to reference $E{row} Dept cell"
     assert all(
-        cell.fill.fgColor.type == "theme" and cell.fill.fgColor.theme == 0
+        cell.fill.fgColor.type == "rgb" and cell.fill.fgColor.rgb == "FFFFFFFF"
         for cell in cas_formula_cells
     )
     # RM cells must match original Week 51 RM formatting (solid FFFFE1FF fill, Arial 8pt)
@@ -503,7 +503,7 @@ def test_week51_full_constraints_and_export(tmp_path: Path):
     assert len(rm_cells) == 8 * 4, f"Expected 32 RM slots (1/hr x 8 trading hours) on Mon, got {len(rm_cells)}"
     assert all(cell.fill.fgColor.rgb == "FFFFE1FF" for cell in rm_cells)
     assert all(cell.font.name == "Arial" and cell.font.size == 8 for cell in rm_cells)
-    # H cells must match original Week 51 H formatting (AT3 dark-blue theme=4 fill, white theme=0 Arial 8pt font)
+    # H cells must be locked to explicit RGB hex (FF156082 fill, white FFFFFFFF Arial 8pt font)
     h_cells = [
         ws_mon.cell(r, c)
         for r in range(20, 193, 2)
@@ -511,9 +511,12 @@ def test_week51_full_constraints_and_export(tmp_path: Path):
         if ws_mon.cell(r, c).value == "H"
     ]
     assert len(h_cells) == 19, f"Expected 19 Huddle cells on Mon (10 morning + 9 at 11:00), got {len(h_cells)}"
-    assert all(cell.fill.fgColor.type == "theme" and cell.fill.fgColor.theme == 4 for cell in h_cells)
-    assert all(cell.font.name == "Arial" and cell.font.size == 8 and cell.font.color.theme == 0 for cell in h_cells)
-    # Every department/CAS formula cell across ALL 7 days (including SV, ADMIN, SM, CAS) must have pristine white base fill
+    assert all(cell.fill.fgColor.type == "rgb" and cell.fill.fgColor.rgb == "FF156082" for cell in h_cells)
+    assert all(
+        cell.font.name == "Arial" and cell.font.size == 8 and cell.font.color.rgb == "FFFFFFFF"
+        for cell in h_cells
+    )
+    # Every department/CAS formula cell AND Conditional Formatting rule across ALL 7 days must use explicit RGB hex
     for d in DAYS:
         ws_d = wb[d]
         for r in range(20, 193, 2):
@@ -523,7 +526,14 @@ def test_week51_full_constraints_and_export(tmp_path: Path):
                 v = str(ws_d.cell(r, c).value or "")
                 if v.startswith("=IF("):
                     fg = ws_d.cell(r, c).fill.fgColor
-                    assert fg.type == "theme" and fg.theme == 0 and fg.tint == 0.0, (
-                        f"Dirty base fill leaked onto {d} r={r} c={c}: type={fg.type} theme={getattr(fg,'theme',None)} tint={fg.tint}"
+                    assert fg.type == "rgb" and fg.rgb == "FFFFFFFF", (
+                        f"Non-RGB white base fill on {d} r={r} c={c}: type={fg.type} rgb={fg.rgb}"
                     )
+        for cf in ws_d.conditional_formatting:
+            for rule in cf.rules:
+                if rule.dxf and rule.dxf.fill and rule.formula:
+                    if rule.formula[0] in ('"L"', '"M"', '"Acc"', '"Stat"', '"HB"', '"HK"', '"HW"', '"Fab"', '"Sto"', '"F"'):
+                        assert rule.dxf.fill.bgColor.type == "rgb", (
+                            f"Theme color still left in {d} CF rule {rule.formula}: {vars(rule.dxf.fill.bgColor)}"
+                        )
     wb.close()

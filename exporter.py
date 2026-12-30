@@ -8,6 +8,7 @@ live Excel formulas.
 """
 from __future__ import annotations
 
+import colorsys
 from copy import copy
 from dataclasses import dataclass
 from datetime import time
@@ -17,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import openpyxl
 from openpyxl.formatting.formatting import ConditionalFormatting
 from openpyxl.styles import PatternFill
+from openpyxl.styles.colors import Color
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.dimensions import ColumnDimension
 
@@ -28,6 +30,78 @@ REQUIRED_TEMPLATE_SHEETS = {"paste report", "Info", "Team", "Weekly", *DAYS, "MH
 
 # Leader First Name highlight fill (matches Mon-Wed C20 pink highlight)
 _LEADER_NAME_FILL = PatternFill("solid", fgColor="FFFFE1FF")
+_PRISTINE_WHITE_FILL = PatternFill("solid", fgColor="FFFFFFFF")
+
+# Canonical Microsoft 365 Office (2023+) theme base colors (OOXML theme indices 0..9)
+# Used to lock all zone Conditional Formatting and legend/task fills to explicit ARGB hex
+# so colors never shift when opened or uploaded from workbooks with a different Excel theme.
+_OFFICE_2023_THEME_HEX: Dict[int, str] = {
+    0: "FFFFFF",  # lt1 (white)
+    1: "000000",  # dk1 (black)
+    2: "E8E8E8",  # lt2 (light grey)
+    3: "0E2841",  # dk2 (dark navy)
+    4: "156082",  # accent1 (teal-blue: H, HB)
+    5: "E97132",  # accent2 (orange: R, GR, F)
+    6: "196B24",  # accent3 (dark green)
+    7: "0F9ED5",  # accent4 (sky blue: Stat, Sto)
+    8: "A02B93",  # accent5 (magenta)
+    9: "4EA72E",  # accent6 (green: L, M, Acc)
+}
+
+
+def _apply_excel_tint(hex6: str, tint: float) -> str:
+    """Apply Excel's OOXML HLS tint formula to a 6-digit RGB hex string, returning 8-digit ARGB."""
+    r = int(hex6[0:2], 16) / 255.0
+    g = int(hex6[2:4], 16) / 255.0
+    b = int(hex6[4:6], 16) / 255.0
+    h, l, s = colorsys.rgb_to_hls(r, g, b)
+    if tint < 0:
+        l = l * (1.0 + tint)
+    elif tint > 0:
+        l = l * (1.0 - tint) + tint
+    l = max(0.0, min(1.0, l))
+    nr, ng, nb = colorsys.hls_to_rgb(h, l, s)
+    return f"FF{int(round(nr * 255)):02X}{int(round(ng * 255)):02X}{int(round(nb * 255)):02X}"
+
+
+def _resolve_color_to_argb(color: Optional[Color]) -> Optional[str]:
+    """Convert an openpyxl theme or tinted RGB Color into an explicit 8-digit ARGB hex string."""
+    if color is None:
+        return None
+    tint = float(getattr(color, "tint", 0.0) or 0.0)
+    if color.type == "theme":
+        base_hex = _OFFICE_2023_THEME_HEX.get(int(color.theme))
+        if base_hex is None:
+            return None
+        return _apply_excel_tint(base_hex, tint)
+    if color.type == "rgb" and isinstance(color.rgb, str) and len(color.rgb) in (6, 8):
+        if color.rgb == "00000000":
+            return None
+        hex6 = color.rgb[-6:]
+        return _apply_excel_tint(hex6, tint) if tint != 0.0 else f"FF{hex6.upper()}"
+    return None
+
+
+def _lock_fill_to_rgb(fill: Optional[PatternFill]) -> Optional[PatternFill]:
+    if fill is None or not fill.fill_type:
+        return fill
+    new_fill = copy(fill)
+    argb = _resolve_color_to_argb(new_fill.fgColor)
+    if argb is not None:
+        new_fill.fgColor = Color(rgb=argb)
+        new_fill.bgColor = Color(rgb=argb)
+    return new_fill
+
+
+def _lock_font_to_rgb(font: Any) -> Any:
+    if font is None:
+        return font
+    new_font = copy(font)
+    if new_font.color is not None:
+        argb = _resolve_color_to_argb(new_font.color)
+        if argb is not None:
+            new_font.color = Color(rgb=argb)
+    return new_font
 
 
 @dataclass
@@ -145,7 +219,15 @@ def _discover_time_columns(ws) -> Dict[int, int]:
 
 
 def _extract_legend_styles(ws) -> Dict[str, Tuple[Any, Any]]:
-    """Extract (font, fill) for each task chip in Row 3 of a daily sheet."""
+    """Lock Row 2-3 legend chips to explicit RGB hex and extract (font, fill) for each task chip."""
+    for r_leg in (2, 3):
+        for c in range(14, ws.max_column + 1):
+            lc = ws.cell(r_leg, c)
+            if lc.fill and lc.fill.fill_type:
+                lc.fill = _lock_fill_to_rgb(lc.fill)
+            if lc.font:
+                lc.font = _lock_font_to_rgb(lc.font)
+
     styles: Dict[str, Tuple[Any, Any]] = {}
     for c in range(14, ws.max_column + 1):
         val = ws.cell(3, c).value
@@ -162,42 +244,81 @@ def _extract_legend_styles(ws) -> Dict[str, Tuple[Any, Any]]:
     return styles
 
 
+def _is_pristine_white_fill(fill: Optional[PatternFill]) -> bool:
+    if not fill or not fill.fgColor:
+        return False
+    fg = fill.fgColor
+    tint = float(getattr(fg, "tint", 0.0) or 0.0)
+    if tint != 0.0:
+        return False
+    if fg.type == "theme" and fg.theme == 0:
+        return True
+    if fg.type == "rgb" and isinstance(fg.rgb, str) and fg.rgb.upper() == "FFFFFFFF":
+        return True
+    return False
+
+
 def _find_virgin_row_pair(ws, time_cols: List[int]) -> int:
     """Find a completely untouched even employee row (20..192) across ALL time columns."""
     for r in range(20, 193, 2):
-        c_fill = ws.cell(r, 3).fill
-        is_theme_white = bool(
-            c_fill
-            and c_fill.fgColor
-            and c_fill.fgColor.type == "theme"
-            and c_fill.fgColor.theme == 0
-            and c_fill.fgColor.tint == 0.0
-        )
+        is_white_name = _is_pristine_white_fill(ws.cell(r, 3).fill)
         all_clean_if_formulas = all(
             str(ws.cell(r, c).value or "").startswith("=IF(")
-            and ws.cell(r, c).fill
-            and ws.cell(r, c).fill.fgColor
-            and ws.cell(r, c).fill.fgColor.type == "theme"
-            and ws.cell(r, c).fill.fgColor.theme == 0
-            and ws.cell(r, c).fill.fgColor.tint == 0.0
+            and _is_pristine_white_fill(ws.cell(r, c).fill)
             for c in time_cols
         )
-        if is_theme_white and all_clean_if_formulas:
+        if is_white_name and all_clean_if_formulas:
             return r
     # Fallback to last template row pair
     return 190
 
 
+def _lock_cf_rule_to_rgb(rule: Any) -> Any:
+    """Convert any theme colors in a Conditional Formatting Rule's dxf to explicit ARGB hex."""
+    rule_copy = copy(rule)
+    if rule_copy.dxf is not None:
+        dxf_copy = copy(rule_copy.dxf)
+        if dxf_copy.fill is not None:
+            fl_copy = copy(dxf_copy.fill)
+            bg_argb = _resolve_color_to_argb(fl_copy.bgColor)
+            fg_argb = _resolve_color_to_argb(fl_copy.fgColor)
+            if bg_argb is not None:
+                fl_copy.bgColor = Color(rgb=bg_argb)
+            if fg_argb is not None:
+                fl_copy.fgColor = Color(rgb=fg_argb)
+            dxf_copy.fill = fl_copy
+        if dxf_copy.font is not None:
+            dxf_copy.font = _lock_font_to_rgb(dxf_copy.font)
+        rule_copy.dxf = dxf_copy
+    return rule_copy
+
+
 def _consolidate_conditional_formatting(ws, last_time_col: int) -> None:
-    """Keep header CFs intact and consolidate fragmented department CFs onto I20:{last_col}193."""
+    """Keep header CFs intact and consolidate department CFs onto I20:{last_col}193 with explicit RGB hex."""
     last_ltr = get_column_letter(last_time_col)
-    header_cfs: List[ConditionalFormatting] = []
+    header_cfs: List[Tuple[str, Any]] = []
     dept_rules_by_key: Dict[Tuple[str, Optional[str], str], Any] = {}
+
+    # Canonical Week 51 department -> explicit ARGB mapping (guaranteed even if an uploaded file lost CF rules)
+    canonical_dept_argb: Dict[str, str] = {
+        '"L"': "FF8ED973",
+        '"M"': "FFB4E5A2",
+        '"Acc"': "FFD9F2D0",
+        '"Stat"': "FF61CBF4",
+        '"HB"': "FF46B1E1",
+        '"HK"': "FF4E95D9",
+        '"HW"': "FFA6CAEC",
+        '"Fab"': "FFDCEAF7",
+        '"Sto"': "FFCAEEFB",
+        '"F"': "FFFBE3D6",
+    }
 
     for cf in list(ws.conditional_formatting):
         touches_header = any(rng.min_row < 20 for rng in cf.sqref.ranges)
         if touches_header:
-            header_cfs.append(cf)
+            sq = str(cf.sqref)
+            for r in cf.rules:
+                header_cfs.append((sq, _lock_cf_rule_to_rgb(r)))
         else:
             for r in cf.rules:
                 if r.type == "containsBlanks":
@@ -206,16 +327,18 @@ def _consolidate_conditional_formatting(ws, last_time_col: int) -> None:
                     first_formula = r.formula[0] if r.formula else ""
                     key = (r.type or "", r.operator, first_formula)
                 if key not in dept_rules_by_key:
-                    rule_copy = copy(r)
+                    rule_copy = _lock_cf_rule_to_rgb(r)
                     if rule_copy.type == "containsBlanks":
                         rule_copy.formula = ["LEN(TRIM(I20))=0"]
+                        if rule_copy.dxf and rule_copy.dxf.fill:
+                            rule_copy.dxf.fill.bgColor = Color(rgb="FFF2F2F2")
+                    elif key[2] in canonical_dept_argb and rule_copy.dxf and rule_copy.dxf.fill:
+                        rule_copy.dxf.fill.bgColor = Color(rgb=canonical_dept_argb[key[2]])
                     dept_rules_by_key[key] = rule_copy
 
     ws.conditional_formatting._cf_rules.clear()
-    for cf in header_cfs:
-        sq = str(cf.sqref)
-        for rule in cf.rules:
-            ws.conditional_formatting.add(sq, rule)
+    for sq, rule in header_cfs:
+        ws.conditional_formatting.add(sq, rule)
 
     target_range = f"I20:{last_ltr}193"
     for rule in dept_rules_by_key.values():
@@ -279,17 +402,22 @@ def _populate_day_sheet(
     chip_styles = _extract_legend_styles(ws)
     virgin_r = _find_virgin_row_pair(ws, time_cols)
 
-    # Snapshot pristine styles for every column 2..last_time_col on even & odd rows
+    # Snapshot pristine styles for every column 2..last_time_col on even & odd rows, locked to explicit RGB
     all_cols = list(range(2, last_time_col + 1))
     even_snaps = {c: _snapshot_cell_style(ws.cell(virgin_r, c)) for c in all_cols}
     odd_snaps = {c: _snapshot_cell_style(ws.cell(virgin_r + 1, c)) for c in all_cols}
-    # Ensure uniform Arial 8pt and pristine white theme=0 base fill across ALL time columns
+    for c in all_cols:
+        even_snaps[c].fill = _lock_fill_to_rgb(even_snaps[c].fill)
+        even_snaps[c].font = _lock_font_to_rgb(even_snaps[c].font)
+        odd_snaps[c].fill = _lock_fill_to_rgb(odd_snaps[c].fill)
+        odd_snaps[c].font = _lock_font_to_rgb(odd_snaps[c].font)
+
+    # Ensure uniform Arial 8pt and explicit RGB white (#FFFFFFFF) base fill across ALL time columns
     ref_time_font = copy(even_snaps[time_cols[0]].font)
-    ref_time_font.color = None
-    ref_time_fill = copy(even_snaps[time_cols[0]].fill)
+    ref_time_font.color = Color(rgb="FF000000")
     for c in time_cols:
         even_snaps[c].font = copy(ref_time_font)
-        even_snaps[c].fill = copy(ref_time_fill)
+        even_snaps[c].fill = copy(_PRISTINE_WHITE_FILL)
 
     # Unmerge any manual note merges in rows >= 20 from previous week
     for rng in list(ws.merged_cells.ranges):
@@ -426,6 +554,12 @@ def export_roster_workbook(
     paste_row_offset = 0
     if has_full_template and src_file is not None:
         wb = openpyxl.load_workbook(src_file, data_only=False)
+        # Enforce the canonical Office 2023+ workbook theme even if src_file came from an older Excel theme
+        if TEMPLATE_PATH.exists():
+            tpl_wb = openpyxl.load_workbook(TEMPLATE_PATH, data_only=False)
+            if tpl_wb.loaded_theme:
+                wb.loaded_theme = tpl_wb.loaded_theme
+            tpl_wb.close()
     else:
         if not TEMPLATE_PATH.exists():
             raise FileNotFoundError(f"Master template not found at {TEMPLATE_PATH}")
