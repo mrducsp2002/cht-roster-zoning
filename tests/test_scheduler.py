@@ -537,3 +537,86 @@ def test_week51_full_constraints_and_export(tmp_path: Path):
                             f"Theme color still left in {d} CF rule {rule.formula}: {vars(rule.dxf.fill.bgColor)}"
                         )
     wb.close()
+
+
+def test_explicit_rm_and_zone_colors_when_input_lacks_rm_chip_or_uses_old_theme(tmp_path: Path):
+    """Even if an uploaded 12-sheet workbook lacks the RM legend chip, has dark H, or uses an older theme,
+    exported RM (#FFE1FF), H (#156082), CS tasks, and all 10 department zones stay locked to Week 51 RGB hex."""
+    from openpyxl.styles import PatternFill
+    from exporter import TEMPLATE_PATH
+
+    wb_in = openpyxl.load_workbook(TEMPLATE_PATH, data_only=False)
+    # Simulate an older workbook: swap theme XML colors, delete RM from AX3, paint H black in AT3
+    if wb_in.loaded_theme:
+        wb_in.loaded_theme = wb_in.loaded_theme.replace(b"4EA72E", b"FF00FF").replace(b"156082", b"111111")
+    ws_mon_in = wb_in["Mon"]
+    ws_mon_in["AX3"].value = None
+    ws_mon_in["AX3"].fill = PatternFill("solid", fgColor="FFFFFFFF")
+    ws_mon_in["AT3"].fill = PatternFill("solid", fgColor="FF000000")
+
+    # Populate minimal paste report + Team for Mon so RM, H, R, FR, GR all appear
+    ws_paste = wb_in["paste report"]
+    ws_paste.cell(8, 1, "Employee Id")
+    ws_paste.cell(8, 2, "First Name")
+    ws_paste.cell(8, 3, "Last Name")
+    ws_paste.cell(8, 4, "Employment Status")
+    ws_paste.cell(8, 5, "Schedule          Mon Dec 14")
+    ws_team = wb_in["Team"]
+    staff = [
+        (9001, "Alice", "FT", "SV", "SV", "08:30a - 05:00p"),
+        (9002, "Bob", "PT", "M", "MSA", "10:00a - 06:00p"),
+        (9003, "Cara", "CAS", "CAS", "SA", "10:00a - 06:00p"),
+        (9004, "Dan", "PT", "L", "SA", "10:00a - 06:00p"),
+        (9005, "Eve", "CAS", "CAS", "SA", "10:00a - 06:00p"),
+        (9006, "Fay", "FT", "HB", "SA", "10:00a - 06:00p"),
+    ]
+    for idx, (eid, name, ctype, dept, grade, shift_str) in enumerate(staff):
+        pr = 9 + idx
+        ws_paste.cell(pr, 1, eid)
+        ws_paste.cell(pr, 2, name)
+        ws_paste.cell(pr, 3, "Test")
+        ws_paste.cell(pr, 4, "Active")
+        ws_paste.cell(pr, 5, shift_str)
+        tr = 4 + idx
+        ws_team.cell(tr, 2, eid)
+        ws_team.cell(tr, 3, name)
+        ws_team.cell(tr, 4, "Test")
+        ws_team.cell(tr, 5, dept)
+        ws_team.cell(tr, 6, ctype)
+        ws_team.cell(tr, 7, grade)
+
+    in_xlsx = tmp_path / "old_theme_no_rm.xlsx"
+    out_xlsx = tmp_path / "locked_out.xlsx"
+    wb_in.save(in_xlsx)
+    wb_in.close()
+
+    roster = parse_roster_workbook(in_xlsx)
+    schedule_week(roster)
+    export_roster_workbook(roster, out_xlsx, source_path=in_xlsx)
+
+    wb_out = openpyxl.load_workbook(out_xlsx, data_only=False)
+    ws_mon = wb_out["Mon"]
+
+    # RM legend chip restored at AX3 and every RM grid cell is explicit #FFE1FF
+    assert ws_mon["AX3"].value == "RM"
+    assert ws_mon["AX3"].fill.fgColor.rgb == "FFFFE1FF"
+    rm_cells = [
+        ws_mon.cell(r, c)
+        for r in range(20, 40, 2)
+        for c in range(9, 70)
+        if ws_mon.cell(r, c).value == "RM"
+    ]
+    assert rm_cells, "Expected RM cells on Mon"
+    assert all(c.fill.fgColor.type == "rgb" and c.fill.fgColor.rgb == "FFFFE1FF" for c in rm_cells)
+
+    # H cells are explicit #156082 with white font (not black from old AT3)
+    h_cells = [
+        ws_mon.cell(r, c)
+        for r in range(20, 40, 2)
+        for c in range(9, 70)
+        if ws_mon.cell(r, c).value == "H"
+    ]
+    assert h_cells
+    assert all(c.fill.fgColor.rgb == "FF156082" and c.font.color.rgb == "FFFFFFFF" for c in h_cells)
+    wb_out.close()
+

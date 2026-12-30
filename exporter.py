@@ -17,8 +17,10 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import openpyxl
 from openpyxl.formatting.formatting import ConditionalFormatting
-from openpyxl.styles import PatternFill
+from openpyxl.formatting.rule import Rule
+from openpyxl.styles import Font, PatternFill
 from openpyxl.styles.colors import Color
+from openpyxl.styles.differential import DifferentialStyle
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.dimensions import ColumnDimension
 
@@ -29,8 +31,66 @@ TEMPLATE_PATH = Path(__file__).parent / "templates" / "cht_template.xlsx"
 REQUIRED_TEMPLATE_SHEETS = {"paste report", "Info", "Team", "Weekly", *DAYS, "MH control"}
 
 # Leader First Name highlight fill (matches Mon-Wed C20 pink highlight)
-_LEADER_NAME_FILL = PatternFill("solid", fgColor="FFFFE1FF")
-_PRISTINE_WHITE_FILL = PatternFill("solid", fgColor="FFFFFFFF")
+_LEADER_NAME_FILL = PatternFill("solid", fgColor="FFFFE1FF", bgColor="FFFFE1FF")
+_PRISTINE_WHITE_FILL = PatternFill("solid", fgColor="FFFFFFFF", bgColor="FFFFFFFF")
+
+# Canonical explicit Week 51 task/break styles (guaranteed even if an uploaded workbook lacks RM or uses different colors)
+_CANONICAL_TASK_STYLES: Dict[str, Tuple[Font, PatternFill]] = {
+    "RM": (
+        Font(name="Arial", size=8, bold=False, color="FF000000"),
+        PatternFill("solid", fgColor="FFFFE1FF", bgColor="FFFFE1FF"),
+    ),
+    "H": (
+        Font(name="Arial", size=8, bold=False, color="FFFFFFFF"),
+        PatternFill("solid", fgColor="FF156082", bgColor="FF156082"),
+    ),
+    "R": (
+        Font(name="Arial", size=8, bold=False, color="FF000000"),
+        PatternFill("solid", fgColor="FFC04F15", bgColor="FFC04F15"),
+    ),
+    "FR": (
+        Font(name="Arial", size=8, bold=False, color="FF000000"),
+        PatternFill("solid", fgColor="FFFFC000", bgColor="FFFFC000"),
+    ),
+    "GR": (
+        Font(name="Arial", size=8, bold=False, color="FF000000"),
+        PatternFill("solid", fgColor="FFF6C6AD", bgColor="FFF6C6AD"),
+    ),
+    "AD": (
+        Font(name="Arial", size=8, bold=False, color="FFFF0000"),
+        PatternFill("solid", fgColor="FFFFFF00", bgColor="FFFFFF00"),
+    ),
+    "RUN": (
+        Font(name="Arial", size=8, bold=False, color="FFFF0000"),
+        PatternFill("solid", fgColor="FFFFFF00", bgColor="FFFFFF00"),
+    ),
+    "40": (
+        Font(name="Arial", size=8, bold=False, color="FF000000"),
+        PatternFill("solid", fgColor="FFA6A6A6", bgColor="FFA6A6A6"),
+    ),
+    "15": (
+        Font(name="Arial", size=8, bold=False, color="FF000000"),
+        PatternFill("solid", fgColor="FFA6A6A6", bgColor="FFA6A6A6"),
+    ),
+    "10": (
+        Font(name="Arial", size=8, bold=False, color="FF000000"),
+        PatternFill("solid", fgColor="FFA6A6A6", bgColor="FFA6A6A6"),
+    ),
+}
+
+# Canonical explicit Week 51 department ARGB fills (used for both Conditional Formatting & Row 3 legend chips)
+_CANONICAL_DEPT_UPPER_ARGB: Dict[str, str] = {
+    "L": "FF8ED973",
+    "M": "FFB4E5A2",
+    "ACC": "FFD9F2D0",
+    "STAT": "FF61CBF4",
+    "HB": "FF46B1E1",
+    "HK": "FF4E95D9",
+    "HW": "FFA6CAEC",
+    "FAB": "FFDCEAF7",
+    "STO": "FFCAEEFB",
+    "F": "FFFBE3D6",
+}
 
 # Canonical Microsoft 365 Office (2023+) theme base colors (OOXML theme indices 0..9)
 # Used to lock all zone Conditional Formatting and legend/task fills to explicit ARGB hex
@@ -219,7 +279,7 @@ def _discover_time_columns(ws) -> Dict[int, int]:
 
 
 def _extract_legend_styles(ws) -> Dict[str, Tuple[Any, Any]]:
-    """Lock Row 2-3 legend chips to explicit RGB hex and extract (font, fill) for each task chip."""
+    """Lock Row 2-3 legend chips to explicit Week 51 RGB hex and return guaranteed task chip styles."""
     for r_leg in (2, 3):
         for c in range(14, ws.max_column + 1):
             lc = ws.cell(r_leg, c)
@@ -234,13 +294,32 @@ def _extract_legend_styles(ws) -> Dict[str, Tuple[Any, Any]]:
         if val is None:
             continue
         key = str(val).strip().upper()
-        if key and key not in styles:
-            cell = ws.cell(3, c)
+        if not key:
+            continue
+        cell = ws.cell(3, c)
+        # Override Row 3 legend chips with canonical Week 51 RGB fills/fonts so older templates match too
+        if key in _CANONICAL_TASK_STYLES:
+            fnt, fl = _CANONICAL_TASK_STYLES[key]
+            cell.font = copy(fnt)
+            cell.fill = copy(fl)
+        elif key in _CANONICAL_DEPT_UPPER_ARGB:
+            argb = _CANONICAL_DEPT_UPPER_ARGB[key]
+            cell.fill = PatternFill("solid", fgColor=argb, bgColor=argb)
+        if key not in styles:
             styles[key] = (copy(cell.font), copy(cell.fill))
 
-    # AD uses the exact same yellow fill + red Arial 8 font as RUN / DEL in Week 51 (e.g. Mon Z52)
-    if "AD" not in styles and "RUN" in styles:
-        styles["AD"] = (copy(styles["RUN"][0]), copy(styles["RUN"][1]))
+    # If an older uploaded workbook had no RM chip at AX3 (and AX3 is empty), populate AX3 in the legend
+    ax3 = ws.cell(3, 50)
+    if ax3.value is None and str(ws.cell(3, 49).value or "").strip().upper() == "ADMIN":
+        ax3.value = "RM"
+        ax3.font = copy(_CANONICAL_TASK_STYLES["RM"][0])
+        ax3.fill = copy(_CANONICAL_TASK_STYLES["RM"][1])
+        ax3.alignment = copy(ws.cell(3, 49).alignment)
+        ax3.border = copy(ws.cell(3, 49).border)
+
+    # Always enforce canonical Week 51 styles for RM, H, R, FR, GR, AD, 40, 10 regardless of source legend
+    for key, (fnt, fl) in _CANONICAL_TASK_STYLES.items():
+        styles[key] = (copy(fnt), copy(fl))
     return styles
 
 
@@ -335,6 +414,24 @@ def _consolidate_conditional_formatting(ws, last_time_col: int) -> None:
                     elif key[2] in canonical_dept_argb and rule_copy.dxf and rule_copy.dxf.fill:
                         rule_copy.dxf.fill.bgColor = Color(rgb=canonical_dept_argb[key[2]])
                     dept_rules_by_key[key] = rule_copy
+
+    # Guarantee all 10 canonical department rules + blank off-shift rule exist even if omitted in input file
+    for dept_formula, argb in canonical_dept_argb.items():
+        key = ("cellIs", "equal", dept_formula)
+        if key not in dept_rules_by_key:
+            dept_rules_by_key[key] = Rule(
+                type="cellIs",
+                operator="equal",
+                formula=[dept_formula],
+                dxf=DifferentialStyle(fill=PatternFill(bgColor=Color(rgb=argb))),
+            )
+    blank_key = ("containsBlanks", None, "")
+    if blank_key not in dept_rules_by_key:
+        dept_rules_by_key[blank_key] = Rule(
+            type="containsBlanks",
+            formula=["LEN(TRIM(I20))=0"],
+            dxf=DifferentialStyle(fill=PatternFill(bgColor=Color(rgb="FFF2F2F2"))),
+        )
 
     ws.conditional_formatting._cf_rules.clear()
     for sq, rule in header_cfs:
