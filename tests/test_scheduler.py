@@ -277,6 +277,28 @@ def test_sanitized_template_no_pii_and_two_sheet_export(tmp_path: Path):
         assert expected in out_wb.sheetnames
     out_wb.close()
 
+    # Verify PT MSA and FT MSA are excluded from GR even when no other PT/CAS is free
+    gr_shifts = [
+        Shift(Employee(201, "PtMsa", "T", "M", "PT", "MSA"), time_to_slot(10, 0), time_to_slot(14, 0)),
+        Shift(Employee(202, "FtMsa", "T", "L", "FT", "MSA"), time_to_slot(10, 0), time_to_slot(14, 0)),
+        Shift(Employee(203, "PtSa", "T", "HB", "PT", "SA"), time_to_slot(10, 0), time_to_slot(14, 0)),
+    ]
+    gr_cfg = DayConfig(
+        open_hour=10,
+        close_hour=14,
+        register_targets={},
+        fr_targets={},
+        gr_targets={10: 1, 11: 1, 12: 1, 13: 1},
+        rm_targets={},
+        ad_hours=[],
+    )
+    gr_ds = DaySchedule(day_name="Mon", date_label="Mon", shifts=gr_shifts)
+    schedule_day(gr_ds, gr_cfg)
+    by_name = {sh.employee.first_name: sh for sh in gr_ds.shifts}
+    assert "GR" not in by_name["PtMsa"].assignments.values()
+    assert "GR" not in by_name["FtMsa"].assignments.values()
+    assert "GR" in by_name["PtSa"].assignments.values()
+
     # Also verify Mon-Wed 11:00 AM Huddle rule (10:00-11:00 starters join 11:00 AM huddle)
     mon_shifts = [
         Shift(Employee(11, "Mon830", "T", "L", "FT", "SA"), time_to_slot(8, 30), time_to_slot(12, 0)),
@@ -346,11 +368,14 @@ def test_week51_full_constraints_and_export(tmp_path: Path):
                     assert emp.grade_upper != SV_GRADE
                     assert emp.is_casual or emp.dept_upper in FR_ELIGIBLE_DEPTS
 
-                # Rule 3: GR only from PT or CAS (and never excluded/SV)
+                # Rule 3: GR only from PT (excluding MSA) or CAS (and never FT, MSA PT/FT, SV, SM, ASM, ADMIN)
                 if task == "GR":
                     assert emp.grade_upper not in EXCLUDED_CS_GRADES
                     assert emp.dept_upper not in EXCLUDED_CS_DEPTS
                     assert emp.grade_upper != SV_GRADE
+                    assert not (emp.grade_upper == "MSA" and (emp.is_part_time or emp.is_full_time)), (
+                        f"PT/FT MSA {emp.first_name} ({emp.contract_upper}/{emp.grade_upper}) got GR on {day_name}"
+                    )
                     assert emp.is_casual or emp.contract_upper in GR_ELIGIBLE_CONTRACTS
 
                 # Rule 4: R never assigned to SM, ASM, or ADMIN

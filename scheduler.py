@@ -56,6 +56,8 @@ def _is_eligible_for_task(emp: Employee, task: str, allow_sv_fallback: bool = Fa
     if task == "FR":
         return emp.is_casual or emp.dept_upper in FR_ELIGIBLE_DEPTS
     if task == "GR":
+        if emp.grade_upper == "MSA" and (emp.is_part_time or emp.is_full_time):
+            return False
         return emp.is_casual or emp.contract_upper in GR_ELIGIBLE_CONTRACTS
     if task == "R":
         return True
@@ -525,8 +527,8 @@ def schedule_customer_service(day_schedule: DaySchedule, day_config: DayConfig) 
     for hour in day_config.trading_hours:
         hour_slots = [hour * 4 + offset for offset in range(4)]
 
-        # Order: RM (PT MSA / FT / SV, 1/hr rotated evenly) -> R (equal CAS & PT Grade SA, max 1h consecutive)
-        #        -> GR (PT/CAS only) -> FR (CAS or M/L/ACC).
+        # Order: RM (PT MSA / FT MSA / SV, 1/hr rotated evenly) -> R (equal CAS & PT Grade SA, max 1h consecutive)
+        #        -> GR (CAS or PT non-MSA only) -> FR (CAS or M/L/ACC).
         # Per-slot scarcity checks stop an earlier task from taking the last person eligible for a later task.
         task_targets = [
             ("RM", day_config.rm_targets.get(hour, 0)),
